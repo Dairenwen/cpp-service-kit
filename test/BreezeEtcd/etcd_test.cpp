@@ -3,14 +3,26 @@
 
 #include <gtest/gtest.h>
 #include <chrono>
+#include <cstdlib>
 #include <future>
 #include <iostream>
 #include <string>
+#include <thread>
+
+namespace
+{
+    // 重启测试可指定独立的 etcd，日常回归沿用开发环境的注册中心。
+    std::string test_url()
+    {
+        const char *url = std::getenv("BREEZE_TEST_ETCD");
+        return url ? url : "http://etcd-service:2379";
+    }
+}
 
 // 测试服务注册、发现和租约到期后的下线通知。
 TEST(BreezeEtcdTest, RegisterAndWatch)
 {
-    const std::string url = "http://etcd-service:2379";
+    const std::string url = test_url();
     const std::string suffix = BreezeUtil::Random::code();
     const std::string user_service = "breeze_user_" + suffix;
     const std::string order_service = "breeze_order_" + suffix;
@@ -68,4 +80,52 @@ TEST(BreezeEtcdTest, RegisterAndWatch)
     EXPECT_EQ(user_offline_result.get(), user_address);
     ASSERT_EQ(order_offline_result.wait_for(std::chrono::seconds(15)), std::future_status::ready);
     EXPECT_EQ(order_offline_result.get(), order_address);
+}
+
+// 主动撤销本次测试的租约，验证服务在原节点上恢复，随后仍能正常下线。
+TEST(BreezeEtcdTest, RegisterAgainAfterLeaseLoss)
+{
+    using namespace std::chrono_literals;
+    const auto url = test_url();
+    const auto service = "breeze_recovery_" + BreezeUtil::Random::code();
+    const std::string address = "127.0.0.1:9010";
+    etcd::Client client(url);
+    std::promise<void> restored;
+    std::promise<void> offline;
+    auto online_result = restored.get_future();
+    auto offline_result = offline.get_future();
+    int online_count = 0;
+    int offline_count = 0;
+    SvcWatcher watcher(url, [&](std::string name, std::string addr)
+    {
+        if (name == service && addr == address && ++online_count == 2)
+            restored.set_value();
+    }, [&](std::string name, std::string addr)
+    {
+        if (name == service && addr == address && ++offline_count == 2)
+            offline.set_value();
+    });
+
+    {
+        SvcProvider provider(url, service, address);
+        ASSERT_TRUE(provider.registry());
+        ASSERT_TRUE(watcher.watch());
+        const auto before = client.ls("/" + service + "/").get();
+        ASSERT_EQ(before.values().size(), 1u);
+        const auto &node = before.value(0);
+        ASSERT_TRUE(client.leaserevoke(node.lease()).get().is_ok());
+
+        // 监听端收到重新上线通知后，按旧键验证新租约及节点地址。
+        ASSERT_EQ(online_result.wait_for(12s), std::future_status::ready);
+        // 等过原来的 3 秒租期，确认新租约持续生效。
+        std::this_thread::sleep_for(4s);
+        const auto after = client.get(node.key()).get();
+        ASSERT_TRUE(after.is_ok());
+        EXPECT_NE(after.value().lease(), node.lease());
+        EXPECT_EQ(after.value().as_string(), address);
+    }
+    ASSERT_EQ(offline_result.wait_for(12s), std::future_status::ready);
+    const auto remaining = client.ls("/" + service + "/").get();
+    ASSERT_TRUE(remaining.is_ok());
+    EXPECT_TRUE(remaining.values().empty());
 }

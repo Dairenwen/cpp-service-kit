@@ -11,11 +11,11 @@ BreezeKit 提供 C++17 服务开发常用模块。发布包适用于 Ubuntu 22.0
   cmake --build build -j
   cpack --config build/CPackConfig.cmake -B build
   ```
-- **安装位置**：将生成的 `BreezeKit-0.1.0-Linux.tar.gz` 解压到 `~/opt`。包中包含 `include/BreezeKit`、`lib`、CMake 配置、说明和许可证。通过 `cmake --install build --prefix "$HOME/.local"` 也可以安装到个人目录。
+- **安装位置**：将生成的 `BreezeKit-0.2.1-Linux.tar.gz` 解压到 `~/opt`。包中包含 `include/BreezeKit`、`lib`、CMake 配置、说明和许可证。通过 `cmake --install build --prefix "$HOME/.local"` 也可以安装到个人目录。
 
   ```bash
   mkdir -p "$HOME/opt"
-  tar -xzf build/BreezeKit-0.1.0-Linux.tar.gz -C "$HOME/opt"
+  tar -xzf build/BreezeKit-0.2.1-Linux.tar.gz -C "$HOME/opt"
   ```
 - **CMake 项目**：在使用方项目中选择所需组件，例如邮件和 Redis：
 
@@ -29,7 +29,7 @@ BreezeKit 提供 C++17 服务开发常用模块。发布包适用于 Ubuntu 22.0
   ```
 
   ```bash
-  cmake -S . -B build -DCMAKE_PREFIX_PATH="$HOME/opt/BreezeKit-0.1.0-Linux"
+  cmake -S . -B build -DCMAKE_PREFIX_PATH="$HOME/opt/BreezeKit-0.2.1-Linux"
   cmake --build build
   ```
 
@@ -68,7 +68,7 @@ BreezeKit 提供 C++17 服务开发常用模块。发布包适用于 Ubuntu 22.0
   bool registered = provider.registry();
   ```
 
-  `SvcWatcher` 接收上线与下线回调，通过 `watch()` 读取并监听服务节点。
+  续租失败时，`SvcProvider` 沿用原节点标识重新注册。`SvcWatcher` 通过 `watch()` 读取并监听服务节点，重连后按最新节点列表补发上线和下线通知。
 
 ## 消息队列
 

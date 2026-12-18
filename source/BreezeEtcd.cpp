@@ -2,11 +2,82 @@
 #include "BreezeLog.hpp"
 #include "BreezeUtil.hpp"
 #include <chrono>
+#include <condition_variable>
 #include <exception>
+#include <map>
+#include <mutex>
 #include <sstream>
 #include <thread>
 #include <utility>
 #include <vector>
+
+// 负责后台续租或监听的恢复与退出，避免 SDK 回调阻塞主线程
+class BreezeEtcdTask
+{
+    struct Signal
+    {
+        std::mutex mutex;              // 保护恢复和退出标志
+        std::condition_variable ready; // 等待连接中断或服务退出
+        bool retry = false;            // 当前连接需要恢复
+        bool stop = false;             // 服务正在退出
+    };
+
+public:
+    // 首次连接同步完成，保证调用方返回时已发布节点或拿到现有节点列表。
+    template <typename Open>
+    bool start(const std::string &address, Open open)
+    {
+        auto client = std::make_shared<etcd::Client>(address);
+        client->set_grpc_timeout(std::chrono::seconds(2)); // etcd内部为grpc，设置grpc的超时时间为2s
+        wait_for_connection(*client);
+
+        auto notify = [signal = _signal]()
+        {
+            std::lock_guard<std::mutex> lock(signal->mutex);
+            signal->retry = true;
+            signal->ready.notify_one();
+        };
+        auto connection = open(*client, notify);
+        if (!connection)
+            return false;
+
+        _worker = std::thread([signal = _signal, client, open, notify, connection = std::move(connection)]() mutable
+                              {
+                                while (true)
+                                {
+                                    std::unique_lock<std::mutex> lock(signal->mutex);
+                                    // 正常运行时等待 SDK 通知，恢复失败时每秒再试一次。
+                                    if (connection)
+                                        signal->ready.wait(lock, [&] { return signal->retry || signal->stop; });
+                                    else
+                                        signal->ready.wait_for(lock, std::chrono::seconds(1), [&] { return signal->stop; });
+                                    if (signal->stop)
+                                        return;
+                                    signal->retry = false;
+
+                                    // SDK 回收旧连接时会等待回调结束，先让出回调使用的锁
+                                    lock.unlock();
+                                    connection.reset();
+                                    connection = open(*client, notify);
+                                } });
+        return true;
+    }
+
+    ~BreezeEtcdTask()
+    {
+        {
+            std::lock_guard<std::mutex> lock(_signal->mutex);
+            _signal->stop = true;
+            _signal->ready.notify_one();
+        }
+        if (_worker.joinable())
+            _worker.join();
+    }
+
+private:
+    std::shared_ptr<Signal> _signal = std::make_shared<Signal>(); // 与 SDK 回调共享的信号
+    std::thread _worker;                                          // 负责重建连接和回收旧连接
+};
 
 // 等待 etcd 请求成功，再执行注册或监听。
 void wait_for_connection(etcd::Client &client)
@@ -27,7 +98,7 @@ SvcProvider::SvcProvider(const std::string &reg_center_addr, const std::string &
 {
 }
 
-// 使用服务名称和实例标识生成注册键。
+// 使用服务名称和实例标识生成注册键
 std::string SvcProvider::make_key()
 {
     std::stringstream ss;
@@ -35,37 +106,34 @@ std::string SvcProvider::make_key()
     return ss.str();
 }
 
-// 创建租约并注册节点，保活失败时尝试重新注册。
+// 创建租约，写入 /服务名称/节点标识 和节点地址，并交给 SDK 续租
 bool SvcProvider::registry()
 {
-    // 1. 创建客户端并等待 etcd 响应。
-    etcd::Client client(_reg_center_addr);
-    wait_for_connection(client);
+    _registration = std::make_shared<BreezeEtcdTask>();
+    return _registration->start(_reg_center_addr, [key = make_key(), address = _svc_addr](etcd::Client &client, const std::function<void()> &notify) -> std::unique_ptr<etcd::KeepAlive>
+                                {
+                                    constexpr int ttl = 3;// 设置租约的过期时间为 3 秒
+                                    auto lease = client.leasegrant(ttl).get();
+                                    if (!lease.is_ok())
+                                    {
+                                        ERR("创建租约失败: {}", lease.error_message());
+                                        return nullptr;
+                                    }
 
-    // 2. 创建 3 秒租约，取得写入数据时需要的租约 ID。
-    auto lease_resp = client.leasegrant(3).get();
-    if (!lease_resp.is_ok())
-    {
-        ERR("创建租约失败: {}", lease_resp.error_message());
-        return false;
-    }
-    auto lease_id = lease_resp.value().lease();
-
-    // 3. 写入服务节点地址，并将键关联到租约。
-    auto resp = client.put(make_key(), _svc_addr, lease_id).get();
-    if (!resp.is_ok())
-    {
-        ERR("添加数据失败: {}", resp.error_message());
-        return false;
-    }
-
-    // 4. 保活对象持续续租，续租失败时尝试重新注册。
-    auto handler = [this](const std::exception_ptr &)
-    {
-        this->registry();
-    };
-    _keepalive.reset(new etcd::KeepAlive(_reg_center_addr, handler, 3, lease_id)); // 续租间隔为 3 秒
-    return true;
+                                    // 注册完成后交给 SDK 续租，失败回调只通知后台任务。
+                                    auto id = lease.value().lease();
+                                    auto resp = client.put(key, address, id).get();
+                                    if (!resp.is_ok())
+                                    {
+                                        ERR("注册服务节点失败: {}", resp.error_message());
+                                        return nullptr;
+                                    }
+                                    auto handler = [key, notify](const std::exception_ptr &)
+                                    {
+                                        WRN("节点 {} 续租中断，准备重新注册", key);
+                                        notify();
+                                    };
+                                    return std::make_unique<etcd::KeepAlive>(client, handler, ttl, id); });
 }
 
 // 保存外部提供的服务上线和下线处理函数。
@@ -76,87 +144,89 @@ SvcWatcher::SvcWatcher(const std::string &reg_center_addr, SvcWatcher::ModCallbc
 {
 }
 
-// 根据注册键 /服务名称/节点标识 提取服务名称。
-std::string SvcWatcher::parse_key(const std::string &key)
+struct ServiceNodes
 {
-    std::vector<std::string> parts;
-    BreezeUtil::STR::split(key, "/", parts);
-    return parts.size() == 2 ? parts[0] : "";
-}
+    SvcWatcher::ModCallbck online;              // 服务上线回调
+    SvcWatcher::ModCallbck offline;             // 服务下线回调
+    std::map<std::string, std::string> entries; // 本地已知节点表，不是 etcd 快照；重连时用它和最新快照对账
 
-// 将节点写入和删除事件交给对应的外部回调。
-void SvcWatcher::callback(const etcd::Response &resp)
-{
-    if (!resp.is_ok())
+    // 节点不在本地表中时上线；地址变化时先下线旧地址，再上线新地址；空地址表示下线。
+    void update(const std::string &key, const std::string &address, bool existing = false)
     {
-        ERR("监控出错: {}", resp.error_message());
-        return;
-    }
-    const auto &events = resp.events();
-    for (const auto &e : events)
-    {
-        if (e.event_type() == etcd::Event::EventType::PUT)
+        std::vector<std::string> parts;
+        BreezeUtil::STR::split(key, "/", parts);
+        if (parts.size() != 2)
+            return;
+
+        const auto &name = parts[0];
+        auto it = entries.find(key);
+        if (it != entries.end())
         {
-            std::string svc_name = parse_key(e.kv().key());
-            if (svc_name.empty())
-                continue;
-            std::string svc_addr = e.kv().as_string();
-            DBG(" {} 服务上线节点: {}", svc_name, svc_addr);
-            if (_online_callback)
-                _online_callback(svc_name, svc_addr);
+            if (it->second == address)
+                return;
+            DBG(" {} 服务下线节点: {}", name, it->second);
+            if (offline)
+                offline(name, it->second);
+            entries.erase(it);
         }
-        else if (e.event_type() == etcd::Event::EventType::DELETE_)
-        {
-            std::string svc_name = parse_key(e.kv().key());
-            if (svc_name.empty())
-                continue;
-            std::string svc_addr = e.prev_kv().as_string();
-            DBG(" {} 服务下线节点: {}", svc_name, svc_addr);
-            if (_offline_callback)
-                _offline_callback(svc_name, svc_addr);
-        }
+        if (address.empty())
+            return;
+
+        entries[key] = address;
+        if (existing)
+            DBG("已有 {} 节点: {}", name, address);
         else
-        {
-            WRN("无效通知类型");
-        }
+            DBG(" {} 服务上线节点: {}", name, address);
+        if (online)
+            online(name, address);
     }
-}
+};
 
-// 读取当前服务节点，并监听以 / 开头的键的变化。
+// 1. 建立本地节点表；首次监听时为空，重连时保留上次已知状态，用于和新快照对账。
 bool SvcWatcher::watch()
 {
-    // 1. 创建客户端并等待 etcd 响应。
-    etcd::Client client(_reg_center_addr);
-    wait_for_connection(client);
+    auto nodes = std::make_shared<ServiceNodes>(ServiceNodes{_online_callback, _offline_callback, {}});
+    _watcher = std::make_shared<BreezeEtcdTask>();
+    return _watcher->start(_reg_center_addr, [nodes](etcd::Client &client, const std::function<void()> &notify) -> std::unique_ptr<etcd::Watcher>
+                           {
+                                // 2. 读取 etcd 当前快照；首次启动和每次重连都会执行这一步。
+                                auto resp = client.ls("/").get();
+                                if (!resp.is_ok())
+                                {
+                                    ERR("读取服务节点失败: {}", resp.error_message());
+                                    return nullptr;
+                                }
 
-    // 2. 遍历当前节点，逐个调用服务上线回调。
-    auto resp = client.ls("/").get();
-    if (!resp.is_ok())
-    {
-        ERR("读取服务节点失败: {}", resp.error_message());
-    }
-    else
-    {
-        for (const auto &v : resp.values())
-        {
-            std::string svc_name = parse_key(v.key());
-            if (svc_name.empty())
-                continue;
-            std::string svc_addr = v.as_string();
-            DBG("已有 {} 节点: {}", svc_name, svc_addr);
-            if (_online_callback)
-                _online_callback(svc_name, svc_addr);
-        }
-    }
+                                // 3. 对比本地表和当前快照：本地有、快照没有的节点，视为已下线。
+                                auto removed = nodes->entries;
+                                for (const auto &value : resp.values())
+                                    removed.erase(value.key());
+                                for (const auto &entry : removed)
+                                    nodes->update(entry.first, {});
 
-    // 3. 读取成功时从下一版本监听，读取失败时从当前开始监听，绑定用户回调处理事件
-    auto cb = std::bind(&SvcWatcher::callback, this, std::placeholders::_1);
-    _watcher.reset(new etcd::Watcher(_reg_center_addr, "/", cb, true)); // 从当前版本开始监听，true表示递归监控目录下所有数据
-    _watcher->Wait([this](bool cond)
-                   {
-                       if (cond)
-                           return;
-                       // 如果监听异常结束，重新发起监听
-                       this->watch(); });
-    return true;
+                                // 4. 合并快照：本地没有的节点通知上线；仍存在且地址没变的节点不重复通知。
+                                for (const auto &value : resp.values())
+                                    nodes->update(value.key(), value.as_string(), true);
+
+                                // 5. 处理快照之后的实时事件，并通过同一份本地节点表去重、更新状态。
+                                auto callback = [nodes](const etcd::Response &response)
+                                {
+                                    for (const auto &event : response.events())
+                                    {
+                                        if (event.event_type() == etcd::Event::EventType::PUT)
+                                            nodes->update(event.kv().key(), event.kv().as_string());
+                                        else if (event.event_type() == etcd::Event::EventType::DELETE_)
+                                            nodes->update(event.kv().key(), {});
+                                    }
+                                };
+
+                                // 6. 监听非主动结束时通知任务恢复；恢复会重新读取快照并建立监听。
+                                auto finished = [notify](bool cancelled)
+                                {
+                                    if (!cancelled)
+                                        notify();
+                                };
+
+                                // 7. 从快照版本的下一版开始监听，衔接快照读取期间及之后发生的变化。
+        return std::make_unique<etcd::Watcher>(client, "/", resp.index() + 1, callback, finished, true); });
 }

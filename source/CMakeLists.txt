@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 # 支持单独配置 source 目录。
 # 从项目根目录构建时沿用顶层设置；直接配置 source 时单独声明项目和安装目录。
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    project(BreezeKitSource VERSION 0.1.0 LANGUAGES CXX)
+    project(BreezeKitSource VERSION 0.2.1 LANGUAGES CXX)
     include(GNUInstallDirs)
     set(CPP_KIT_BUILD_DIR "${CMAKE_BINARY_DIR}")
 endif()
